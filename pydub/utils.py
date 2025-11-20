@@ -5,11 +5,17 @@ import json
 import os
 import re
 import sys
+import time
 from subprocess import Popen, PIPE
 from math import log, ceil
 from tempfile import TemporaryFile
 from warnings import warn
 from functools import wraps
+
+from .exceptions import (
+    MissingDependencyError,
+    ExternalCommandTimeoutError
+)
 
 try:
     import audioop
@@ -74,6 +80,34 @@ def _fd_or_path_or_tempfile(fd, mode='w+b', tempfile=True):
         pass
 
     return fd, close_fd
+
+def cleanup_tempfile(file_path, max_retries=3):
+    """
+    Cleanup a temporary file with retry mechanism.
+    
+    Args:
+        file_path: path to the temporary file
+        max_retries: maximum number of retries (default: 3)
+    
+    Returns:
+        bool: True if cleanup was successful, False otherwise
+    """
+    import logging
+    logger = logging.getLogger(__name__)
+    
+    for attempt in range(max_retries):
+        try:
+            if os.path.exists(file_path):
+                os.remove(file_path)
+                return True
+            return True
+        except (OSError, IOError) as e:
+            if attempt < max_retries - 1:
+                time.sleep(0.1)  # Wait 100ms before retrying
+            else:
+                logger.warning("Failed to clean up temporary file '%s' after %d attempts: %s", 
+                               file_path, max_retries, str(e))
+                return False
 
 
 def db_to_float(db, using_amplitude=True):
@@ -159,49 +193,75 @@ def which(program):
         program_path = os.path.join(envdir, program)
         if os.path.isfile(program_path) and os.access(program_path, os.X_OK):
             return program_path
+    return None
 
 
 def get_encoder_name():
     """
     Return enconder default application for system, either avconv or ffmpeg
     """
-    if which("avconv"):
-        return "avconv"
-    elif which("ffmpeg"):
-        return "ffmpeg"
-    else:
-        # should raise exception
-        warn("Couldn't find ffmpeg or avconv - defaulting to ffmpeg, but may not work", RuntimeWarning)
-        return "ffmpeg"
+    encoder = which("avconv") or which("ffmpeg")
+    if not encoder:
+        raise MissingDependencyError("Couldn't find ffmpeg or avconv")
+    return os.path.basename(encoder).rsplit('.', 1)[0]
 
 
 def get_player_name():
     """
-    Return enconder default application for system, either avconv or ffmpeg
+    Return player default application for system, either avplay or ffplay
     """
-    if which("avplay"):
-        return "avplay"
-    elif which("ffplay"):
-        return "ffplay"
-    else:
-        # should raise exception
-        warn("Couldn't find ffplay or avplay - defaulting to ffplay, but may not work", RuntimeWarning)
-        return "ffplay"
+    player = which("avplay") or which("ffplay")
+    if not player:
+        raise MissingDependencyError("Couldn't find ffplay or avplay")
+    return os.path.basename(player).rsplit('.', 1)[0]
 
 
 def get_prober_name():
     """
-    Return probe application, either avconv or ffmpeg
+    Return probe application, either avprobe or ffprobe
     """
-    if which("avprobe"):
-        return "avprobe"
-    elif which("ffprobe"):
-        return "ffprobe"
-    else:
-        # should raise exception
-        warn("Couldn't find ffprobe or avprobe - defaulting to ffprobe, but may not work", RuntimeWarning)
-        return "ffprobe"
+    prober = which("avprobe") or which("ffprobe")
+    if not prober:
+        raise MissingDependencyError("Couldn't find ffprobe or avprobe")
+    return os.path.basename(prober).rsplit('.', 1)[0]
 
+
+def run_subprocess_command(command, stdin_data=None, timeout=300):
+    """
+    Run a subprocess command with timeout and improved error handling.
+    
+    Args:
+        command: list of command arguments
+        stdin_data: data to pass to stdin
+        timeout: timeout in seconds (default: 300)
+    
+    Returns:
+        tuple: (output, stderr_output)
+    
+    Raises:
+        ExternalCommandTimeoutError: if the command times out
+        RuntimeError: if the command exits with a non-zero status
+    """
+    stdin_parameter = PIPE if stdin_data is not None else None
+    
+    process = Popen(command, stdin=stdin_parameter, stdout=PIPE, stderr=PIPE)
+    
+    try:
+        output, stderr_output = process.communicate(input=stdin_data, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate()  # Clean up
+        raise ExternalCommandTimeoutError("Command '%s' timed out after %d seconds" % (" ".join(command), timeout))
+    
+    if process.returncode != 0:
+        # Handle case where stderr is empty
+        error_msg = stderr_output.decode("utf-8", 'ignore').strip()
+        if not error_msg:
+            error_msg = output.decode("utf-8", 'ignore').strip() or "Unknown error"
+        raise RuntimeError("Command '%s' returned non-zero exit status %d with error: %s" % (
+            " ".join(command), process.returncode, error_msg))
+    
+    return output, stderr_output
 
 def fsdecode(filename):
     """Wrapper for os.fsdecode which was introduced in python 3.2 ."""
@@ -275,16 +335,18 @@ def mediainfo_json(filepath, read_ahead_limit=-1):
             file.close()
 
     command = [prober, '-of', 'json'] + command_args
-    res = Popen(command, stdin=stdin_parameter, stdout=PIPE, stderr=PIPE)
-    output, stderr = res.communicate(input=stdin_data)
-    output = output.decode("utf-8", 'ignore')
-    stderr = stderr.decode("utf-8", 'ignore')
+    try:
+        output, stderr = run_subprocess_command(command, stdin_data=stdin_data)
+        output = output.decode("utf-8", 'ignore')
+        stderr = stderr.decode("utf-8", 'ignore')
+    except (RuntimeError, ExternalCommandTimeoutError) as e:
+        # If ffprobe didn't give any information, just return it
+        # (for example, because the file doesn't exist)
+        return None
 
     try:
         info = json.loads(output)
-    except  json.decoder.JSONDecodeError:
-        # If ffprobe didn't give any information, just return it
-        # (for example, because the file doesn't exist)
+    except json.decoder.JSONDecodeError:
         return None
     if not info:
         return info
@@ -388,9 +450,10 @@ def cache_codecs(function):
 def get_supported_codecs():
     encoder = get_encoder_name()
     command = [encoder, "-codecs"]
-    res = Popen(command, stdout=PIPE, stderr=PIPE)
-    output = res.communicate()[0].decode("utf-8")
-    if res.returncode != 0:
+    try:
+        output, stderr = run_subprocess_command(command)
+        output = output.decode("utf-8")
+    except (RuntimeError, ExternalCommandTimeoutError) as e:
         return []
 
     if sys.platform == 'win32':

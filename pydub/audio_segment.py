@@ -7,8 +7,9 @@ from tempfile import NamedTemporaryFile
 import wave
 import sys
 import struct
+import threading
 from .logging_utils import log_conversion, log_subprocess_output
-from .utils import mediainfo_json, fsdecode
+from .utils import mediainfo_json, fsdecode, run_subprocess_command
 import base64
 from collections import namedtuple
 
@@ -78,6 +79,11 @@ def classproperty(func):
 
     return ClassPropertyDescriptor(func)
 
+
+# Thread lock for concurrent operations
+_conversion_lock = threading.Lock()
+
+audio_segment_from_file_lock = threading.Lock()
 
 AUDIO_FILE_EXT_ALIASES = {
     "m4a": "mp4",
@@ -197,9 +203,9 @@ class AudioSegment(object):
         elif self.sample_width is not None:
             if len(data) % (self.sample_width * self.channels) != 0:
                 raise ValueError("data length must be a multiple of '(sample_width * channels)'")
-
+            
             self.frame_width = self.channels * self.sample_width
-            self._data = data
+            self._data = data or b''
 
         # keep support for 'metadata' until audio params are used everywhere
         elif kwargs.get('metadata', False):
@@ -256,6 +262,18 @@ class AudioSegment(object):
             self.frame_width = self.channels * self.sample_width
 
         super(AudioSegment, self).__init__(*args, **kwargs)
+
+    def _ensure_valid(self):
+        """
+        Ensure the audio segment is valid (not empty).
+        
+        Raises:
+            InvalidAudioSegmentError: if the audio segment is invalid
+        """
+        from .exceptions import InvalidAudioSegmentError
+        
+        if not self._data:
+            raise InvalidAudioSegmentError("Audio segment is empty or invalid")
 
     @property
     def raw_data(self):
@@ -612,18 +630,18 @@ class AudioSegment(object):
 
         log_conversion(conversion_command)
 
-        with open(os.devnull, 'rb') as devnull:
-            p = subprocess.Popen(conversion_command, stdin=devnull, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        p_out, p_err = p.communicate()
+        from .exceptions import ExternalCommandTimeoutError, CouldntDecodeError
+        try:
+            p_out, p_err = run_subprocess_command(conversion_command)
+        except ExternalCommandTimeoutError as e:
+            raise CouldntDecodeError(str(e))
+        except RuntimeError as e:
+            raise CouldntDecodeError("Decoding failed. ffmpeg/avlib returned error: {0}".format(str(e)))
 
         log_subprocess_output(p_out)
         log_subprocess_output(p_err)
 
         try:
-            if p.returncode != 0:
-                raise CouldntDecodeError(
-                    "Decoding failed. ffmpeg returned error code: {0}\n\nOutput from ffmpeg/avlib:\n\n{1}".format(
-                        p.returncode, p_err.decode(errors='ignore') ))
             obj = cls._from_safe_wav(output)
         finally:
             input_file.close()
@@ -643,6 +661,12 @@ class AudioSegment(object):
 
     @classmethod
     def from_file(cls, file, format=None, codec=None, parameters=None, start_second=None, duration=None, **kwargs):
+        """
+        Create an AudioSegment from a file.
+        
+        This method is thread-safe.
+        """
+        with audio_segment_from_file_lock:
         orig_file = file
         try:
             filename = fsdecode(file)
@@ -825,6 +849,11 @@ class AudioSegment(object):
                cover=None):
         """
         Export an AudioSegment to a file with given options
+        
+        Raises:
+            InvalidAudioSegmentError: if the audio segment is empty or invalid
+        """
+        self._ensure_valid()
 
         out_f (string):
             Path to destination audio file. Also accepts os.PathLike objects on
@@ -959,18 +988,18 @@ class AudioSegment(object):
         log_conversion(conversion_command)
 
         # read stdin / write stdout
-        with open(os.devnull, 'rb') as devnull:
-            p = subprocess.Popen(conversion_command, stdin=devnull, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        p_out, p_err = p.communicate()
+        from .exceptions import ExternalCommandTimeoutError
+        try:
+            p_out, p_err = run_subprocess_command(conversion_command)
+        except ExternalCommandTimeoutError as e:
+            raise CouldntEncodeError(str(e))
+        except RuntimeError as e:
+            raise CouldntEncodeError(
+                "Encoding failed. ffmpeg/avlib returned error: {0}\n\nCommand:{1}".format(
+                    str(e), conversion_command ))
 
         log_subprocess_output(p_out)
         log_subprocess_output(p_err)
-
-        try:
-            if p.returncode != 0:
-                raise CouldntEncodeError(
-                    "Encoding failed. ffmpeg/avlib returned error code: {0}\n\nCommand:{1}\n\nOutput from ffmpeg/avlib:\n\n{2}".format(
-                        p.returncode, conversion_command, p_err.decode(errors='ignore') ))
 
             output.seek(0)
             out_f.write(output.read())
@@ -1062,6 +1091,14 @@ class AudioSegment(object):
                                'frame_width': frame_width})
 
     def split_to_mono(self):
+        """
+        Splits a stereo AudioSegment into a list of two mono AudioSegment
+        objects (left and right).
+        
+        Raises:
+            InvalidAudioSegmentError: if the audio segment is empty or invalid
+        """
+        self._ensure_valid()
         if self.channels == 1:
             return [self]
 
