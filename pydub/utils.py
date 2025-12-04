@@ -11,6 +11,7 @@ from tempfile import TemporaryFile
 from warnings import warn
 from functools import wraps
 
+
 try:
     import audioop
 except ImportError:
@@ -18,6 +19,11 @@ except ImportError:
 
 if sys.version_info >= (3, 0):
     basestring = str
+
+# Import our new modules
+from .resource_manager import run_ffmpeg_command, DEFAULT_TIMEOUT
+from .monitoring import log_debug, log_error, log_ffmpeg_command, log_ffmpeg_output, log_ffmpeg_error, track_performance
+from .exceptions import FFmpegError, ResourceLimitExceededError
 
 FRAME_WIDTHS = {
     8: 1,
@@ -248,7 +254,8 @@ def get_extra_info(stderr):
     return extra_info
 
 
-def mediainfo_json(filepath, read_ahead_limit=-1):
+@track_performance('mediainfo_json')
+def mediainfo_json(filepath, read_ahead_limit=-1, timeout=DEFAULT_TIMEOUT):
     """Return json dictionary with media info(codec, duration, size, bitrate...) from filepath
     """
     prober = get_prober_name()
@@ -257,17 +264,16 @@ def mediainfo_json(filepath, read_ahead_limit=-1):
         "-show_format",
         "-show_streams",
     ]
+    
+    stdin_data = None
     try:
         command_args += [fsdecode(filepath)]
-        stdin_parameter = None
-        stdin_data = None
     except TypeError:
         if prober == 'ffprobe':
             command_args += ["-read_ahead_limit", str(read_ahead_limit),
                              "cache:pipe:0"]
         else:
             command_args += ["-"]
-        stdin_parameter = PIPE
         file, close_file = _fd_or_path_or_tempfile(filepath, 'rb', tempfile=False)
         file.seek(0)
         stdin_data = file.read()
@@ -275,21 +281,32 @@ def mediainfo_json(filepath, read_ahead_limit=-1):
             file.close()
 
     command = [prober, '-of', 'json'] + command_args
-    res = Popen(command, stdin=stdin_parameter, stdout=PIPE, stderr=PIPE)
-    output, stderr = res.communicate(input=stdin_data)
-    output = output.decode("utf-8", 'ignore')
-    stderr = stderr.decode("utf-8", 'ignore')
-
+    
     try:
-        info = json.loads(output)
-    except  json.decoder.JSONDecodeError:
-        # If ffprobe didn't give any information, just return it
-        # (for example, because the file doesn't exist)
-        return None
-    if not info:
-        return info
+        log_ffmpeg_command(command, filepath=filepath)
+        output, stderr = run_ffmpeg_command(command, timeout=timeout, 
+                                           context={'operation': 'mediainfo', 'filepath': filepath})
+        log_ffmpeg_output(output, stderr)
+        
+        output_str = output.decode("utf-8", 'ignore')
+        stderr_str = stderr.decode("utf-8", 'ignore')
+        
+        try:
+            info = json.loads(output_str)
+        except json.decoder.JSONDecodeError as e:
+            log_error("Failed to parse FFprobe output", exception=e, output=output_str[:500])
+            return None
+            
+        if not info:
+            return info
 
-    extra_info = get_extra_info(stderr)
+        extra_info = get_extra_info(stderr_str)
+
+    except (FFmpegError, ResourceLimitExceededError) as e:
+        log_ffmpeg_error(command, e.error_code if hasattr(e, 'error_code') else -1, 
+                        e.output if hasattr(e, 'output') else str(e), 
+                        filepath=filepath, timeout=timeout)
+        return None
 
     audio_streams = [x for x in info['streams'] if x['codec_type'] == 'audio']
     if len(audio_streams) == 0:
