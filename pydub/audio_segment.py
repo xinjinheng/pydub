@@ -40,7 +40,16 @@ from .exceptions import (
     CouldntDecodeError,
     CouldntEncodeError,
     MissingAudioParameter,
+    FileFormatError,
+    CodecNotSupportedError,
+    ResourceLimitExceededError,
+    FFmpegError,
+    CorruptedAudioFileError,
+    ProgressInterruptedError,
 )
+from .resource_manager import run_ffmpeg_command, DEFAULT_TIMEOUT, retry_operation
+from .monitoring import log_debug, log_error, log_ffmpeg_command, log_ffmpeg_output, log_ffmpeg_error, track_performance
+from .audio_repair import is_valid_audio_file, repair_wav_file
 
 if sys.version_info >= (3, 0):
     basestring = str
@@ -610,21 +619,30 @@ class AudioSegment(object):
             # extend arguments with arbitrary set
             conversion_command.extend(parameters)
 
-        log_conversion(conversion_command)
-
-        with open(os.devnull, 'rb') as devnull:
-            p = subprocess.Popen(conversion_command, stdin=devnull, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        p_out, p_err = p.communicate()
-
-        log_subprocess_output(p_out)
-        log_subprocess_output(p_err)
-
+        log_ffmpeg_command(conversion_command, filepath=input_file.name)
+        
         try:
-            if p.returncode != 0:
-                raise CouldntDecodeError(
-                    "Decoding failed. ffmpeg returned error code: {0}\n\nOutput from ffmpeg/avlib:\n\n{1}".format(
-                        p.returncode, p_err.decode(errors='ignore') ))
+            # 使用带超时控制的FFmpeg命令执行
+            p_out, p_err = run_ffmpeg_command(
+                conversion_command, 
+                timeout=DEFAULT_TIMEOUT,
+                context={'operation': 'decode', 'filepath': input_file.name, 'format': format}
+            )
+            log_ffmpeg_output(p_out, p_err)
+            
             obj = cls._from_safe_wav(output)
+        except FFmpegError as e:
+            log_ffmpeg_error(conversion_command, e.error_code, e.output, 
+                           filepath=input_file.name, timeout=DEFAULT_TIMEOUT)
+            raise CouldntDecodeError(
+                "Decoding failed. ffmpeg returned error code: {0}\n\nOutput from ffmpeg/avlib:\n\n{1}".format(
+                    e.error_code, e.output.decode(errors='ignore') ),
+                context={'command': conversion_command, 'error_code': e.error_code}
+            )
+        except ResourceLimitExceededError as e:
+            log_error("Resource limit exceeded during decoding", exception=e, 
+                     filepath=input_file.name, timeout=DEFAULT_TIMEOUT)
+            raise
         finally:
             input_file.close()
             output.close()
@@ -761,18 +779,39 @@ class AudioSegment(object):
             # extend arguments with arbitrary set
             conversion_command.extend(parameters)
 
-        log_conversion(conversion_command)
-
-        p = subprocess.Popen(conversion_command, stdin=stdin_parameter,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        p_out, p_err = p.communicate(input=stdin_data)
-
-        if p.returncode != 0 or len(p_out) == 0:
+        log_ffmpeg_command(conversion_command, filepath=filename)
+        
+        try:
+            # 使用带超时控制的FFmpeg命令执行
+            p_out, p_err = run_ffmpeg_command(
+                conversion_command, 
+                timeout=DEFAULT_TIMEOUT,
+                stdin_data=stdin_data,
+                context={'operation': 'decode', 'filepath': filename, 'format': format}
+            )
+            log_ffmpeg_output(p_out, p_err)
+            
+            if len(p_out) == 0:
+                raise CouldntDecodeError(
+                    "Decoding failed. No output returned from ffmpeg.",
+                    context={'command': conversion_command, 'filepath': filename}
+                )
+        except FFmpegError as e:
+            log_ffmpeg_error(conversion_command, e.error_code, e.output, 
+                           filepath=filename, timeout=DEFAULT_TIMEOUT)
             if close_file:
                 file.close()
             raise CouldntDecodeError(
                 "Decoding failed. ffmpeg returned error code: {0}\n\nOutput from ffmpeg/avlib:\n\n{1}".format(
-                    p.returncode, p_err.decode(errors='ignore') ))
+                    e.error_code, e.output.decode(errors='ignore') ),
+                context={'command': conversion_command, 'error_code': e.error_code}
+            )
+        except ResourceLimitExceededError as e:
+            log_error("Resource limit exceeded during decoding", exception=e, 
+                     filepath=filename, timeout=DEFAULT_TIMEOUT)
+            if close_file:
+                file.close()
+            raise
 
         p_out = bytearray(p_out)
         fix_wav_headers(p_out)
@@ -821,6 +860,7 @@ class AudioSegment(object):
             file.close()
         return obj
 
+    @track_performance('export')
     def export(self, out_f=None, format='mp3', codec=None, bitrate=None, parameters=None, tags=None, id3v2_version='4',
                cover=None):
         """
@@ -956,25 +996,32 @@ class AudioSegment(object):
             "-f", format, output.name,  # output options (filename last)
         ])
 
-        log_conversion(conversion_command)
-
-        # read stdin / write stdout
-        with open(os.devnull, 'rb') as devnull:
-            p = subprocess.Popen(conversion_command, stdin=devnull, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        p_out, p_err = p.communicate()
-
-        log_subprocess_output(p_out)
-        log_subprocess_output(p_err)
-
+        log_ffmpeg_command(conversion_command, filepath=out_f.name if hasattr(out_f, 'name') else None)
+        
         try:
-            if p.returncode != 0:
-                raise CouldntEncodeError(
-                    "Encoding failed. ffmpeg/avlib returned error code: {0}\n\nCommand:{1}\n\nOutput from ffmpeg/avlib:\n\n{2}".format(
-                        p.returncode, conversion_command, p_err.decode(errors='ignore') ))
-
+            # 使用带超时控制的FFmpeg命令执行
+            p_out, p_err = run_ffmpeg_command(
+                conversion_command, 
+                timeout=DEFAULT_TIMEOUT,
+                context={'operation': 'encode', 'format': format, 'codec': codec}
+            )
+            log_ffmpeg_output(p_out, p_err)
+            
             output.seek(0)
             out_f.write(output.read())
-
+        except FFmpegError as e:
+            log_ffmpeg_error(conversion_command, e.error_code, e.output, 
+                           filepath=out_f.name if hasattr(out_f, 'name') else None, 
+                           timeout=DEFAULT_TIMEOUT)
+            raise CouldntEncodeError(
+                "Encoding failed. ffmpeg/avlib returned error code: {0}\n\nCommand:{1}\n\nOutput from ffmpeg/avlib:\n\n{2}".format(
+                    e.error_code, conversion_command, e.output.decode(errors='ignore') ),
+                context={'command': conversion_command, 'error_code': e.error_code}
+            )
+        except ResourceLimitExceededError as e:
+            log_error("Resource limit exceeded during encoding", exception=e, 
+                     format=format, codec=codec)
+            raise
         finally:
             data.close()
             output.close()
