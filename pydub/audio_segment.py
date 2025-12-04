@@ -31,6 +31,12 @@ from .utils import (
     get_encoder_name,
     get_array_type,
     audioop,
+    run_ffmpeg_command,
+    temp_file_manager,
+    retry_with_backoff,
+    DEFAULT_FFMPEG_TIMEOUT,
+    MAX_AUDIO_FILE_MEMORY,
+    cleanup_temp_files
 )
 from .exceptions import (
     TooManyMissingFrames,
@@ -40,6 +46,13 @@ from .exceptions import (
     CouldntDecodeError,
     CouldntEncodeError,
     MissingAudioParameter,
+    FileFormatError,
+    CodecNotSupportedError,
+    ResourceLimitExceededError,
+    FFmpegError,
+    OperationTimeoutError,
+    RetryExhaustedError,
+    AudioFileCorruptedError
 )
 
 if sys.version_info >= (3, 0):
@@ -642,7 +655,8 @@ class AudioSegment(object):
 
 
     @classmethod
-    def from_file(cls, file, format=None, codec=None, parameters=None, start_second=None, duration=None, **kwargs):
+    @retry_with_backoff(exceptions=(FFmpegError, OperationTimeoutError, OSError))
+    def from_file(cls, file, format=None, codec=None, parameters=None, start_second=None, duration=None, timeout=DEFAULT_FFMPEG_TIMEOUT, **kwargs):
         orig_file = file
         try:
             filename = fsdecode(file)
@@ -650,146 +664,200 @@ class AudioSegment(object):
             filename = None
         file, close_file = _fd_or_path_or_tempfile(file, 'rb', tempfile=False)
 
-        if format:
-            format = format.lower()
-            format = AUDIO_FILE_EXT_ALIASES.get(format, format)
+        try:
+            if format:
+                format = format.lower()
+                format = AUDIO_FILE_EXT_ALIASES.get(format, format)
 
-        def is_format(f):
-            f = f.lower()
-            if format == f:
-                return True
+            def is_format(f):
+                f = f.lower()
+                if format == f:
+                    return True
 
-            if filename:
-                return filename.lower().endswith(".{0}".format(f))
+                if filename:
+                    return filename.lower().endswith(".{0}".format(f))
 
-            return False
+                return False
 
-        if is_format("wav"):
-            try:
+            if is_format("wav"):
+                try:
+                    if start_second is None and duration is None:
+                        return cls._from_safe_wav(file)
+                    elif start_second is not None and duration is None:
+                        return cls._from_safe_wav(file)[start_second*1000:]
+                    elif start_second is None and duration is not None:
+                        return cls._from_safe_wav(file)[:duration*1000]
+                    else:
+                        return cls._from_safe_wav(file)[start_second*1000:(start_second+duration)*1000]
+                except Exception as e:
+                    file.seek(0)
+                    raise AudioFileCorruptedError(
+                        "Corrupted WAV file",
+                        context={"filepath": filename, "error": str(e)}
+                    ) from e
+            elif is_format("raw") or is_format("pcm"):
+                try:
+                    sample_width = kwargs['sample_width']
+                    frame_rate = kwargs['frame_rate']
+                    channels = kwargs['channels']
+                except KeyError as e:
+                    raise MissingAudioParameter(
+                        f"Missing required parameter for raw PCM file: {e}",
+                        context={"filepath": filename}
+                    ) from e
+                
+                metadata = {
+                    'sample_width': sample_width,
+                    'frame_rate': frame_rate,
+                    'channels': channels,
+                    'frame_width': channels * sample_width
+                }
+                
+                # Check if file size exceeds memory limit
+                if filename and os.path.getsize(filename) > MAX_AUDIO_FILE_MEMORY:
+                    raise ResourceLimitExceededError(
+                        "Raw PCM file exceeds maximum memory limit",
+                        context={"filepath": filename, "size": os.path.getsize(filename), "max_limit": MAX_AUDIO_FILE_MEMORY}
+                    )
+                
                 if start_second is None and duration is None:
-                    return cls._from_safe_wav(file)
+                    return cls(data=file.read(), metadata=metadata)
                 elif start_second is not None and duration is None:
-                    return cls._from_safe_wav(file)[start_second*1000:]
+                    return cls(data=file.read(), metadata=metadata)[start_second*1000:]
                 elif start_second is None and duration is not None:
-                    return cls._from_safe_wav(file)[:duration*1000]
+                    return cls(data=file.read(), metadata=metadata)[:duration*1000]
                 else:
-                    return cls._from_safe_wav(file)[start_second*1000:(start_second+duration)*1000]
-            except:
-                file.seek(0)
-        elif is_format("raw") or is_format("pcm"):
-            sample_width = kwargs['sample_width']
-            frame_rate = kwargs['frame_rate']
-            channels = kwargs['channels']
-            metadata = {
-                'sample_width': sample_width,
-                'frame_rate': frame_rate,
-                'channels': channels,
-                'frame_width': channels * sample_width
-            }
+                    return cls(data=file.read(), metadata=metadata)[start_second*1000:(start_second+duration)*1000]
+
+            conversion_command = [cls.converter,
+                                  '-y',  # always overwrite existing files
+                                  ]
+
+            # If format is not defined
+            # ffmpeg/avconv will detect it automatically
+            if format:
+                conversion_command += ["-f", format]
+
+            if codec:
+                # force audio decoder
+                conversion_command += ["-acodec", codec]
+
+            read_ahead_limit = kwargs.get('read_ahead_limit', -1)
+            if filename:
+                conversion_command += ["-i", filename]
+                stdin_data = None
+                
+                # Check if file size exceeds memory limit
+                if os.path.getsize(filename) > MAX_AUDIO_FILE_MEMORY:
+                    raise ResourceLimitExceededError(
+                        "Audio file exceeds maximum memory limit",
+                        context={"filepath": filename, "size": os.path.getsize(filename), "max_limit": MAX_AUDIO_FILE_MEMORY}
+                    )
+            else:
+                if cls.converter == 'ffmpeg':
+                    conversion_command += ["-read_ahead_limit", str(read_ahead_limit),
+                                           "-i", "cache:pipe:0"]
+                else:
+                    conversion_command += ["-i", "-"]
+                stdin_data = file.read()
+
+            if codec:
+                info = None
+            else:
+                try:
+                    info = mediainfo_json(orig_file, read_ahead_limit=read_ahead_limit)
+                except FFmpegError as e:
+                    raise AudioFileCorruptedError(
+                        "Failed to read media information",
+                        context={"filepath": filename, "error": str(e)}
+                    ) from e
+                    
+            if info:
+                audio_streams = [x for x in info['streams'] if x['codec_type'] == 'audio']
+                if not audio_streams:
+                    raise FileFormatError(
+                        "No audio streams found in file",
+                        context={"filepath": filename}
+                    )
+                    
+                # This is a workaround for some ffprobe versions that always say
+                # that mp3/mp4/aac/webm/ogg files contain fltp samples
+                audio_codec = audio_streams[0].get('codec_name')
+                if (audio_streams[0].get('sample_fmt') == 'fltp' and
+                        audio_codec in ['mp3', 'mp4', 'aac', 'webm', 'ogg']):
+                    bits_per_sample = 16
+                else:
+                    bits_per_sample = audio_streams[0].get('bits_per_sample', 16)
+                
+                if bits_per_sample == 8:
+                    acodec = 'pcm_u8'
+                else:
+                    acodec = 'pcm_s%dle' % bits_per_sample
+
+                conversion_command += ["-acodec", acodec]
+
+            conversion_command += [
+                "-vn",  # Drop any video streams if there are any
+                "-f", "wav"  # output options (filename last)
+            ]
+
+            if start_second is not None:
+                conversion_command += ["-ss", str(start_second)]
+
+            if duration is not None:
+                conversion_command += ["-t", str(duration)]
+
+            conversion_command += ["-"]
+
+            if parameters is not None:
+                # extend arguments with arbitrary set
+                conversion_command.extend(parameters)
+
+            log_conversion(conversion_command)
+
+            try:
+                p_out, p_err = run_ffmpeg_command(conversion_command, timeout=timeout, stdin_data=stdin_data)
+            except FFmpegError as e:
+                raise CouldntDecodeError(
+                    "Decoding failed",
+                    context={"filepath": filename, "format": format, "codec": codec}
+                ) from e
+            except OperationTimeoutError as e:
+                raise OperationTimeoutError(
+                    "Decoding timed out",
+                    context={"filepath": filename, "timeout": timeout}
+                ) from e
+
+            if len(p_out) == 0:
+                raise CouldntDecodeError(
+                    "No output received from decoder",
+                    context={"filepath": filename, "format": format}
+                )
+
+            p_out = bytearray(p_out)
+            fix_wav_headers(p_out)
+            p_out = bytes(p_out)
+            
+            try:
+                obj = cls(p_out)
+            except Exception as e:
+                raise CouldntDecodeError(
+                    "Failed to create AudioSegment from decoded data",
+                    context={"filepath": filename, "error": str(e)}
+                ) from e
+
             if start_second is None and duration is None:
-                return cls(data=file.read(), metadata=metadata)
+                return obj
             elif start_second is not None and duration is None:
-                return cls(data=file.read(), metadata=metadata)[start_second*1000:]
+                return obj[0:]
             elif start_second is None and duration is not None:
-                return cls(data=file.read(), metadata=metadata)[:duration*1000]
+                return obj[:duration * 1000]
             else:
-                return cls(data=file.read(), metadata=metadata)[start_second*1000:(start_second+duration)*1000]
-
-        conversion_command = [cls.converter,
-                              '-y',  # always overwrite existing files
-                              ]
-
-        # If format is not defined
-        # ffmpeg/avconv will detect it automatically
-        if format:
-            conversion_command += ["-f", format]
-
-        if codec:
-            # force audio decoder
-            conversion_command += ["-acodec", codec]
-
-        read_ahead_limit = kwargs.get('read_ahead_limit', -1)
-        if filename:
-            conversion_command += ["-i", filename]
-            stdin_parameter = None
-            stdin_data = None
-        else:
-            if cls.converter == 'ffmpeg':
-                conversion_command += ["-read_ahead_limit", str(read_ahead_limit),
-                                       "-i", "cache:pipe:0"]
-            else:
-                conversion_command += ["-i", "-"]
-            stdin_parameter = subprocess.PIPE
-            stdin_data = file.read()
-
-        if codec:
-            info = None
-        else:
-            info = mediainfo_json(orig_file, read_ahead_limit=read_ahead_limit)
-        if info:
-            audio_streams = [x for x in info['streams']
-                             if x['codec_type'] == 'audio']
-            # This is a workaround for some ffprobe versions that always say
-            # that mp3/mp4/aac/webm/ogg files contain fltp samples
-            audio_codec = audio_streams[0].get('codec_name')
-            if (audio_streams[0].get('sample_fmt') == 'fltp' and
-                    audio_codec in ['mp3', 'mp4', 'aac', 'webm', 'ogg']):
-                bits_per_sample = 16
-            else:
-                bits_per_sample = audio_streams[0]['bits_per_sample']
-            if bits_per_sample == 8:
-                acodec = 'pcm_u8'
-            else:
-                acodec = 'pcm_s%dle' % bits_per_sample
-
-            conversion_command += ["-acodec", acodec]
-
-        conversion_command += [
-            "-vn",  # Drop any video streams if there are any
-            "-f", "wav"  # output options (filename last)
-        ]
-
-        if start_second is not None:
-            conversion_command += ["-ss", str(start_second)]
-
-        if duration is not None:
-            conversion_command += ["-t", str(duration)]
-
-        conversion_command += ["-"]
-
-        if parameters is not None:
-            # extend arguments with arbitrary set
-            conversion_command.extend(parameters)
-
-        log_conversion(conversion_command)
-
-        p = subprocess.Popen(conversion_command, stdin=stdin_parameter,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        p_out, p_err = p.communicate(input=stdin_data)
-
-        if p.returncode != 0 or len(p_out) == 0:
+                return obj[0:duration * 1000]
+                
+        finally:
             if close_file:
                 file.close()
-            raise CouldntDecodeError(
-                "Decoding failed. ffmpeg returned error code: {0}\n\nOutput from ffmpeg/avlib:\n\n{1}".format(
-                    p.returncode, p_err.decode(errors='ignore') ))
-
-        p_out = bytearray(p_out)
-        fix_wav_headers(p_out)
-        p_out = bytes(p_out)
-        obj = cls(p_out)
-
-        if close_file:
-            file.close()
-
-        if start_second is None and duration is None:
-            return obj
-        elif start_second is not None and duration is None:
-            return obj[0:]
-        elif start_second is None and duration is not None:
-            return obj[:duration * 1000]
-        else:
-            return obj[0:duration * 1000]
 
     @classmethod
     def from_mp3(cls, file, parameters=None):
@@ -821,8 +889,9 @@ class AudioSegment(object):
             file.close()
         return obj
 
+    @retry_with_backoff(exceptions=(FFmpegError, OperationTimeoutError, OSError))
     def export(self, out_f=None, format='mp3', codec=None, bitrate=None, parameters=None, tags=None, id3v2_version='4',
-               cover=None):
+               cover=None, timeout=DEFAULT_FFMPEG_TIMEOUT):
         """
         Export an AudioSegment to a file with given options
 
@@ -900,86 +969,95 @@ class AudioSegment(object):
             out_f.seek(0)
             return out_f
 
-        output = NamedTemporaryFile(mode="w+b", delete=False)
+        with temp_file_manager() as temp_files:
+            # Use temp_file_manager to automatically clean up temporary files
+            output = temp_files.create(mode="w+b")
 
-        # build converter command to export
-        conversion_command = [
-            self.converter,
-            '-y',  # always overwrite existing files
-            "-f", "wav", "-i", data.name,  # input options (filename last)
-        ]
+            # build converter command to export
+            conversion_command = [
+                self.converter,
+                '-y',  # always overwrite existing files
+                "-f", "wav", "-i", data.name,  # input options (filename last)
+            ]
 
-        if codec is None:
-            codec = self.DEFAULT_CODECS.get(format, None)
+            if codec is None:
+                codec = self.DEFAULT_CODECS.get(format, None)
+                if not codec:
+                    raise CodecNotSupportedError(
+                        "No encoder found for format",
+                        context={"format": format}
+                    )
 
-        if cover is not None:
-            if cover.lower().endswith(('.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff')) and format == "mp3":
-                conversion_command.extend(["-i", cover, "-map", "0", "-map", "1", "-c:v", "mjpeg"])
-            else:
-                raise AttributeError(
-                    "Currently cover images are only supported by MP3 files. The allowed image formats are: .tif, .jpg, .bmp, .jpeg and .png.")
+            if cover is not None:
+                if cover.lower().endswith(('.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff')) and format == "mp3":
+                    conversion_command.extend(["-i", cover, "-map", "0", "-map", "1", "-c:v", "mjpeg"])
+                else:
+                    raise FileFormatError(
+                        "Cover images are only supported by MP3 files with specific image formats",
+                        context={"format": format, "cover_path": cover}
+                    )
 
-        if codec is not None:
-            # force audio encoder
-            conversion_command.extend(["-acodec", codec])
+            if codec is not None:
+                # force audio encoder
+                conversion_command.extend(["-acodec", codec])
 
-        if bitrate is not None:
-            conversion_command.extend(["-b:a", bitrate])
+            if bitrate is not None:
+                conversion_command.extend(["-b:a", bitrate])
 
-        if parameters is not None:
-            # extend arguments with arbitrary set
-            conversion_command.extend(parameters)
+            if parameters is not None:
+                # extend arguments with arbitrary set
+                conversion_command.extend(parameters)
 
-        if tags is not None:
-            if not isinstance(tags, dict):
-                raise InvalidTag("Tags must be a dictionary.")
-            else:
-                # Extend converter command with tags
-                # print(tags)
-                for key, value in tags.items():
-                    conversion_command.extend(
-                        ['-metadata', '{0}={1}'.format(key, value)])
+            if tags is not None:
+                if not isinstance(tags, dict):
+                    raise InvalidTag("Tags must be a dictionary.")
+                else:
+                    # Extend converter command with tags
+                    for key, value in tags.items():
+                        conversion_command.extend(
+                            ['-metadata', '{0}={1}'.format(key, value)])
 
-                if format == 'mp3':
-                    # set id3v2 tag version
-                    if id3v2_version not in id3v2_allowed_versions:
-                        raise InvalidID3TagVersion(
-                            "id3v2_version not allowed, allowed versions: %s" % id3v2_allowed_versions)
-                    conversion_command.extend([
-                        "-id3v2_version", id3v2_version
-                    ])
+                    if format == 'mp3':
+                        # set id3v2 tag version
+                        if id3v2_version not in id3v2_allowed_versions:
+                            raise InvalidID3TagVersion(
+                                "id3v2_version not allowed, allowed versions: %s" % id3v2_allowed_versions)
+                            conversion_command.extend([
+                                "-id3v2_version", id3v2_version
+                            ])
 
-        if sys.platform == 'darwin' and codec == 'mp3':
-            conversion_command.extend(["-write_xing", "0"])
+            if sys.platform == 'darwin' and codec == 'mp3':
+                conversion_command.extend(["-write_xing", "0"])
 
-        conversion_command.extend([
-            "-f", format, output.name,  # output options (filename last)
-        ])
+            conversion_command.extend([
+                "-f", format, output.name,  # output options (filename last)
+            ])
 
-        log_conversion(conversion_command)
+            log_conversion(conversion_command)
 
-        # read stdin / write stdout
-        with open(os.devnull, 'rb') as devnull:
-            p = subprocess.Popen(conversion_command, stdin=devnull, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        p_out, p_err = p.communicate()
-
-        log_subprocess_output(p_out)
-        log_subprocess_output(p_err)
-
-        try:
-            if p.returncode != 0:
+            try:
+                # Use run_ffmpeg_command for better resource management and timeout
+                p_out, p_err = run_ffmpeg_command(conversion_command, timeout=timeout)
+            except FFmpegError as e:
                 raise CouldntEncodeError(
-                    "Encoding failed. ffmpeg/avlib returned error code: {0}\n\nCommand:{1}\n\nOutput from ffmpeg/avlib:\n\n{2}".format(
-                        p.returncode, conversion_command, p_err.decode(errors='ignore') ))
+                    "Encoding failed",
+                    context={"format": format, "codec": codec, "output_path": out_f.name if hasattr(out_f, 'name') else None}
+                ) from e
+            except OperationTimeoutError as e:
+                raise OperationTimeoutError(
+                    "Encoding timed out",
+                    context={"format": format, "timeout": timeout}
+                ) from e
+
+            log_subprocess_output(p_out)
+            log_subprocess_output(p_err)
 
             output.seek(0)
             out_f.write(output.read())
 
-        finally:
-            data.close()
-            output.close()
-            os.unlink(data.name)
-            os.unlink(output.name)
+        # Close and clean up the intermediate WAV file
+        data.close()
+        os.unlink(data.name)
 
         out_f.seek(0)
         return out_f

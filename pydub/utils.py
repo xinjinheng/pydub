@@ -1,15 +1,124 @@
 from __future__ import division
 from io import BufferedReader
-
+import contextlib
 import json
 import os
 import re
 import sys
-from subprocess import Popen, PIPE
+import threading
+import time
+from subprocess import Popen, PIPE, TimeoutExpired
 from math import log, ceil
-from tempfile import TemporaryFile
+from tempfile import TemporaryFile, NamedTemporaryFile
 from warnings import warn
 from functools import wraps
+from .exceptions import (
+    FFmpegError,
+    OperationTimeoutError,
+    TempFileCleanupError,
+    ResourceLimitExceededError,
+    RetryExhaustedError
+)
+from .resource_manager import get_resource_pool, MAX_AUDIO_FILE_MEMORY
+
+# Default timeout for FFmpeg/avconv operations (seconds)
+DEFAULT_FFMPEG_TIMEOUT = 30
+
+
+
+# Temporary file registry for cleanup
+_temp_files = set()
+_temp_files_lock = threading.Lock()
+
+@contextlib.contextmanager
+def temp_file_manager(suffix='', prefix='tmp', dir=None, delete=True):
+    """Context manager for temporary files with automatic cleanup"""
+    temp_file = NamedTemporaryFile(suffix=suffix, prefix=prefix, dir=dir, delete=False)
+    temp_file_path = temp_file.name
+    
+    with _temp_files_lock:
+        _temp_files.add(temp_file_path)
+    
+    try:
+        yield temp_file
+    finally:
+        temp_file.close()
+        if delete:
+            try:
+                os.unlink(temp_file_path)
+                with _temp_files_lock:
+                    _temp_files.discard(temp_file_path)
+            except OSError as e:
+                raise TempFileCleanupError(f"Failed to delete temporary file {temp_file_path}: {e}")
+
+def cleanup_temp_files():
+    """Clean up all registered temporary files"""
+    with _temp_files_lock:
+        for temp_file_path in list(_temp_files):
+            try:
+                os.unlink(temp_file_path)
+                _temp_files.discard(temp_file_path)
+            except OSError:
+                pass
+
+def run_ffmpeg_command(command, timeout=DEFAULT_FFMPEG_TIMEOUT, stdin_data=None):
+    """Run FFmpeg/avconv command with timeout and resource management"""
+    resource_pool = get_resource_pool()
+    
+    with resource_pool.acquire_resource(timeout=timeout):
+        start_time = time.time()
+        
+        try:
+            with Popen(command, stdin=PIPE if stdin_data else None, 
+                      stdout=PIPE, stderr=PIPE) as process:
+                try:
+                    stdout, stderr = process.communicate(
+                        input=stdin_data, timeout=timeout
+                    )
+                except TimeoutExpired:
+                    process.kill()
+                    stdout, stderr = process.communicate()
+                    raise OperationTimeoutError(
+                        f"FFmpeg command timed out after {timeout} seconds",
+                        context={"command": command, "timeout": timeout}
+                    )
+                
+                if process.returncode != 0:
+                    raise FFmpegError(
+                        "FFmpeg command failed",
+                        command=command,
+                        return_code=process.returncode,
+                        stderr=stderr.decode(errors='ignore')
+                    )
+                
+                return stdout, stderr
+                
+        except Exception as e:
+            raise FFmpegError(
+                f"FFmpeg command execution failed: {e}",
+                command=command
+            ) from e
+
+def retry_with_backoff(func, max_retries=3, backoff_factor=0.5, exceptions=(OSError,)):
+    """Decorator to add retry logic with exponential backoff"""
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        last_exception = None
+        
+        for attempt in range(max_retries):
+            try:
+                return func(*args, **kwargs)
+            except exceptions as e:
+                last_exception = e
+                wait_time = backoff_factor * (2 ** attempt)
+                time.sleep(wait_time)
+        
+        raise RetryExhaustedError(
+            f"All {max_retries} retry attempts failed",
+            context={"function": func.__name__, "last_exception": str(last_exception)}
+        ) from last_exception
+    
+    return wrapper
 
 try:
     import audioop
@@ -248,6 +357,25 @@ def get_extra_info(stderr):
     return extra_info
 
 
+@retry_with_backoff
+@contextlib.contextmanager
+def _get_file_data(filepath, read_ahead_limit=-1):
+    """Context manager to get file data for ffprobe"""
+    try:
+        command_args = [fsdecode(filepath)]
+        stdin_data = None
+        yield command_args, stdin_data
+    except TypeError:
+        file, close_file = _fd_or_path_or_tempfile(filepath, 'rb', tempfile=False)
+        try:
+            file.seek(0)
+            stdin_data = file.read()
+            command_args = ["-read_ahead_limit", str(read_ahead_limit), "cache:pipe:0"] if get_prober_name() == 'ffprobe' else ["-"]
+            yield command_args, stdin_data
+        finally:
+            if close_file:
+                file.close()
+
 def mediainfo_json(filepath, read_ahead_limit=-1):
     """Return json dictionary with media info(codec, duration, size, bitrate...) from filepath
     """
@@ -257,32 +385,27 @@ def mediainfo_json(filepath, read_ahead_limit=-1):
         "-show_format",
         "-show_streams",
     ]
-    try:
-        command_args += [fsdecode(filepath)]
-        stdin_parameter = None
-        stdin_data = None
-    except TypeError:
-        if prober == 'ffprobe':
-            command_args += ["-read_ahead_limit", str(read_ahead_limit),
-                             "cache:pipe:0"]
-        else:
-            command_args += ["-"]
-        stdin_parameter = PIPE
-        file, close_file = _fd_or_path_or_tempfile(filepath, 'rb', tempfile=False)
-        file.seek(0)
-        stdin_data = file.read()
-        if close_file:
-            file.close()
-
-    command = [prober, '-of', 'json'] + command_args
-    res = Popen(command, stdin=stdin_parameter, stdout=PIPE, stderr=PIPE)
-    output, stderr = res.communicate(input=stdin_data)
-    output = output.decode("utf-8", 'ignore')
-    stderr = stderr.decode("utf-8", 'ignore')
+    
+    with _get_file_data(filepath, read_ahead_limit) as (file_args, stdin_data):
+        command = [prober, '-of', 'json'] + command_args + file_args
+        
+        try:
+            output, stderr = run_ffmpeg_command(command, stdin_data=stdin_data)
+        except FFmpegError as e:
+            raise FFmpegError(
+                "Failed to get media info",
+                command=command,
+                return_code=e.return_code,
+                stderr=e.stderr,
+                context={"filepath": filepath}
+            ) from e
+        
+        output = output.decode("utf-8", 'ignore')
+        stderr = stderr.decode("utf-8", 'ignore')
 
     try:
         info = json.loads(output)
-    except  json.decoder.JSONDecodeError:
+    except json.decoder.JSONDecodeError:
         # If ffprobe didn't give any information, just return it
         # (for example, because the file doesn't exist)
         return None
