@@ -5,7 +5,7 @@ import json
 import os
 import re
 import sys
-from subprocess import Popen, PIPE
+from subprocess import Popen, PIPE, TimeoutExpired
 from math import log, ceil
 from tempfile import TemporaryFile
 from warnings import warn
@@ -161,32 +161,12 @@ def which(program):
             return program_path
 
 
-def get_encoder_name():
-    """
-    Return enconder default application for system, either avconv or ffmpeg
-    """
-    if which("avconv"):
-        return "avconv"
-    elif which("ffmpeg"):
-        return "ffmpeg"
-    else:
-        # should raise exception
-        warn("Couldn't find ffmpeg or avconv - defaulting to ffmpeg, but may not work", RuntimeWarning)
-        return "ffmpeg"
+def get_encoder_name():    """    Return enconder default application for system, either avconv or ffmpeg    """    from .exceptions import CodecNotSupportedError    
+    if which("avconv"):        return "avconv"    elif which("ffmpeg"):        return "ffmpeg"    else:        raise CodecNotSupportedError("Couldn't find ffmpeg or avconv on the system.")
 
 
-def get_player_name():
-    """
-    Return enconder default application for system, either avconv or ffmpeg
-    """
-    if which("avplay"):
-        return "avplay"
-    elif which("ffplay"):
-        return "ffplay"
-    else:
-        # should raise exception
-        warn("Couldn't find ffplay or avplay - defaulting to ffplay, but may not work", RuntimeWarning)
-        return "ffplay"
+def get_player_name():    """    Return player default application for system, either avplay or ffplay    """    from .exceptions import CodecNotSupportedError    
+    if which("avplay"):        return "avplay"    elif which("ffplay"):        return "ffplay"    else:        raise CodecNotSupportedError("Couldn't find ffplay or avplay on the system.")
 
 
 def get_prober_name():
@@ -201,6 +181,66 @@ def get_prober_name():
         # should raise exception
         warn("Couldn't find ffprobe or avprobe - defaulting to ffprobe, but may not work", RuntimeWarning)
         return "ffprobe"
+
+def get_converter_version(converter=None):
+    """
+    Return the version of the specified converter (ffmpeg or avconv),
+    or the default converter if none is specified.
+    
+    Returns a tuple of integers representing the version number (major, minor, patch).
+    """
+    if converter is None:
+        converter = get_encoder_name()
+    
+    # 运行转换器并获取版本信息
+    try:
+        output = subprocess.check_output([converter, "-version"], stderr=subprocess.STDOUT)
+        output = output.decode(errors='ignore')
+    except subprocess.CalledProcessError:
+        # 如果运行失败，尝试使用 -v 选项
+        try:
+            output = subprocess.check_output([converter, "-v", "quiet", "-version"], stderr=subprocess.STDOUT)
+            output = output.decode(errors='ignore')
+        except subprocess.CalledProcessError:
+            # 如果仍然失败，返回 None
+            return None
+    
+    # 解析版本信息
+    import re
+    version_regex = r"version\s+(\d+)\.(\d+)\.(\d+)"  # 匹配 "version x.y.z"
+    match = re.search(version_regex, output)
+    
+    if match:
+        major = int(match.group(1))
+        minor = int(match.group(2))
+        patch = int(match.group(3))
+        return (major, minor, patch)
+    else:
+        # 如果无法解析版本信息，返回 None
+        return None
+
+def is_converter_version_at_least(major, minor=0, patch=0, converter=None):
+    """
+    Check if the specified converter version is at least the given version.
+    
+    Returns True if the converter version is at least the given version, otherwise False.
+    """
+    converter_version = get_converter_version(converter)
+    
+    if converter_version is None:
+        # 如果无法获取版本信息，默认返回 True
+        return True
+    
+    # 比较版本号
+    if converter_version[0] > major:
+        return True
+    elif converter_version[0] == major:
+        if converter_version[1] > minor:
+            return True
+        elif converter_version[1] == minor:
+            return converter_version[2] >= patch
+    
+    return False
 
 
 def fsdecode(filename):

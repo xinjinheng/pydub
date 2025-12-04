@@ -3,14 +3,16 @@ from __future__ import division
 import array
 import os
 import subprocess
-from tempfile import NamedTemporaryFile
 import wave
 import sys
 import struct
-from .logging_utils import log_conversion, log_subprocess_output
+from .logging_utils import log_conversion, log_subprocess_output, timed_operation
 from .utils import mediainfo_json, fsdecode
 import base64
 from collections import namedtuple
+
+# 导入资源管理器
+from .resource_manager import temporary_file
 
 try:
     from StringIO import StringIO
@@ -31,6 +33,7 @@ from .utils import (
     get_encoder_name,
     get_array_type,
     audioop,
+    is_converter_version_at_least,
 )
 from .exceptions import (
     TooManyMissingFrames,
@@ -40,7 +43,10 @@ from .exceptions import (
     CouldntDecodeError,
     CouldntEncodeError,
     MissingAudioParameter,
+    OperationTimeoutError,
 )
+
+import time
 
 if sys.version_info >= (3, 0):
     basestring = str
@@ -503,6 +509,7 @@ class AudioSegment(object):
         )
 
     @classmethod
+    @timed_operation("from_file_using_temporary_files")
     def from_file_using_temporary_files(cls, file, format=None, codec=None, parameters=None, start_second=None, duration=None, **kwargs):
         orig_file = file
         file, close_file = _fd_or_path_or_tempfile(file, 'rb', tempfile=False)
@@ -558,26 +565,28 @@ class AudioSegment(object):
             else:
                 return obj[start_second * 1000:(start_second + duration) * 1000]
 
-        input_file = NamedTemporaryFile(mode='wb', delete=False)
-        try:
-            input_file.write(file.read())
-        except(OSError):
+        # 创建输入临时文件
+        with temporary_file(mode='wb') as input_file:
+            try:
+                input_file.write(file.read())
+            except(OSError):
+                # 如果写入失败，尝试使用更大的缓冲区
+                input_file.close()
+                with temporary_file(mode='wb', buffering=2 ** 31 - 1) as input_file:
+                    if close_file:
+                        file.close()
+                    close_file = True
+                    file = open(orig_file, buffering=2 ** 13 - 1, mode='rb')
+                    reader = file.read(2 ** 31 - 1)
+                    while reader:
+                        input_file.write(reader)
+                        reader = file.read(2 ** 31 - 1)
             input_file.flush()
-            input_file.close()
-            input_file = NamedTemporaryFile(mode='wb', delete=False, buffering=2 ** 31 - 1)
             if close_file:
                 file.close()
-            close_file = True
-            file = open(orig_file, buffering=2 ** 13 - 1, mode='rb')
-            reader = file.read(2 ** 31 - 1)
-            while reader:
-                input_file.write(reader)
-                reader = file.read(2 ** 31 - 1)
-        input_file.flush()
-        if close_file:
-            file.close()
 
-        output = NamedTemporaryFile(mode="rb", delete=False)
+            # 创建输出临时文件
+            with temporary_file(mode="rb") as output:
 
         conversion_command = [cls.converter,
                               '-y',  # always overwrite existing files
@@ -612,24 +621,44 @@ class AudioSegment(object):
 
         log_conversion(conversion_command)
 
-        with open(os.devnull, 'rb') as devnull:
-            p = subprocess.Popen(conversion_command, stdin=devnull, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        p_out, p_err = p.communicate()
+        max_retries = 3
+        retry_delay = 1  # 重试间隔时间（秒）
 
-        log_subprocess_output(p_out)
-        log_subprocess_output(p_err)
+        for attempt in range(max_retries):
+            try:
+                with open(os.devnull, 'rb') as devnull:
+                    p = subprocess.Popen(conversion_command, stdin=devnull, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                try:
+                    p_out, p_err = p.communicate(timeout=30)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p_out, p_err = p.communicate()
+                    raise OperationTimeoutError(
+                        "Decoding operation timed out after 30 seconds.",
+                        operation="decode",
+                        timeout=30
+                    )
 
-        try:
-            if p.returncode != 0:
-                raise CouldntDecodeError(
-                    "Decoding failed. ffmpeg returned error code: {0}\n\nOutput from ffmpeg/avlib:\n\n{1}".format(
-                        p.returncode, p_err.decode(errors='ignore') ))
-            obj = cls._from_safe_wav(output)
+                log_subprocess_output(p_out)
+                log_subprocess_output(p_err)
+
+                if p.returncode != 0:
+                    raise CouldntDecodeError(
+                        "Decoding failed. ffmpeg returned error code: {0}\n\nOutput from ffmpeg/avlib:\n\n{1}".format(
+                            p.returncode, p_err.decode(errors='ignore') ))
+                obj = cls._from_safe_wav(output)
+                break  # 成功解码，跳出循环
+            except (CouldntDecodeError, OperationTimeoutError) as e:
+                if attempt == max_retries - 1:
+                    # 最后一次尝试失败，重新抛出异常
+                    raise e
+                # 不是最后一次尝试，等待一段时间后重试
+                time.sleep(retry_delay)
+                retry_delay *= 2  # 指数退避
+
         finally:
-            input_file.close()
-            output.close()
-            os.unlink(input_file.name)
-            os.unlink(output.name)
+            # 资源管理器会自动清理临时文件，所以我们不需要手动清理
+            pass
 
         if start_second is None and duration is None:
             return obj
@@ -642,6 +671,7 @@ class AudioSegment(object):
 
 
     @classmethod
+    @timed_operation("from_file")
     def from_file(cls, file, format=None, codec=None, parameters=None, start_second=None, duration=None, **kwargs):
         orig_file = file
         try:
@@ -709,14 +739,23 @@ class AudioSegment(object):
             conversion_command += ["-acodec", codec]
 
         read_ahead_limit = kwargs.get('read_ahead_limit', -1)
+        
+        # 检查 FFmpeg 版本，根据版本调整命令参数
+        is_new_ffmpeg_version = is_converter_version_at_least(4, 0, 0, cls.converter)
+        
         if filename:
             conversion_command += ["-i", filename]
             stdin_parameter = None
             stdin_data = None
         else:
             if cls.converter == 'ffmpeg':
-                conversion_command += ["-read_ahead_limit", str(read_ahead_limit),
-                                       "-i", "cache:pipe:0"]
+                if is_new_ffmpeg_version:
+                    # 对于 FFmpeg 4.0 及以上版本，使用 -read_ahead_limit 参数
+                    conversion_command += ["-read_ahead_limit", str(read_ahead_limit),
+                                           "-i", "cache:pipe:0"]
+                else:
+                    # 对于 FFmpeg 4.0 以下版本，不使用 -read_ahead_limit 参数
+                    conversion_command += ["-i", "cache:pipe:0"]
             else:
                 conversion_command += ["-i", "-"]
             stdin_parameter = subprocess.PIPE
@@ -765,7 +804,16 @@ class AudioSegment(object):
 
         p = subprocess.Popen(conversion_command, stdin=stdin_parameter,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        p_out, p_err = p.communicate(input=stdin_data)
+        try:
+            p_out, p_err = p.communicate(input=stdin_data, timeout=30)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p_out, p_err = p.communicate()
+            raise OperationTimeoutError(
+                "Decoding operation timed out after 30 seconds.",
+                operation="decode",
+                timeout=30
+            )
 
         if p.returncode != 0 or len(p_out) == 0:
             if close_file:
@@ -821,6 +869,7 @@ class AudioSegment(object):
             file.close()
         return obj
 
+    @timed_operation("export")
     def export(self, out_f=None, format='mp3', codec=None, bitrate=None, parameters=None, tags=None, id3v2_version='4',
                cover=None):
         """
@@ -875,10 +924,12 @@ class AudioSegment(object):
         # wav with no ffmpeg parameters can just be written directly to out_f
         easy_wav = format == "wav" and codec is None and parameters is None
 
+        # 创建临时文件来存储WAV数据
         if easy_wav:
             data = out_f
         else:
-            data = NamedTemporaryFile(mode="wb", delete=False)
+            # 使用资源管理器创建临时文件
+            with temporary_file(mode="wb") as data:
 
         pcm_for_wav = self._data
         if self.sample_width == 1:
@@ -900,7 +951,8 @@ class AudioSegment(object):
             out_f.seek(0)
             return out_f
 
-        output = NamedTemporaryFile(mode="w+b", delete=False)
+        # 创建输出临时文件
+        with temporary_file(mode="w+b") as output:
 
         # build converter command to export
         conversion_command = [
@@ -959,27 +1011,46 @@ class AudioSegment(object):
         log_conversion(conversion_command)
 
         # read stdin / write stdout
-        with open(os.devnull, 'rb') as devnull:
-            p = subprocess.Popen(conversion_command, stdin=devnull, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        p_out, p_err = p.communicate()
+        max_retries = 3
+        retry_delay = 1  # 重试间隔时间（秒）
 
-        log_subprocess_output(p_out)
-        log_subprocess_output(p_err)
+        for attempt in range(max_retries):
+            try:
+                with open(os.devnull, 'rb') as devnull:
+                    p = subprocess.Popen(conversion_command, stdin=devnull, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                try:
+                    p_out, p_err = p.communicate(timeout=30)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p_out, p_err = p.communicate()
+                    raise OperationTimeoutError(
+                        "Encoding operation timed out after 30 seconds.",
+                        operation="encode",
+                        timeout=30
+                    )
 
-        try:
-            if p.returncode != 0:
-                raise CouldntEncodeError(
-                    "Encoding failed. ffmpeg/avlib returned error code: {0}\n\nCommand:{1}\n\nOutput from ffmpeg/avlib:\n\n{2}".format(
-                        p.returncode, conversion_command, p_err.decode(errors='ignore') ))
+                log_subprocess_output(p_out)
+                log_subprocess_output(p_err)
 
-            output.seek(0)
-            out_f.write(output.read())
+                if p.returncode != 0:
+                    raise CouldntEncodeError(
+                        "Encoding failed. ffmpeg/avlib returned error code: {0}\n\nCommand:{1}\n\nOutput from ffmpeg/avlib:\n\n{2}".format(
+                            p.returncode, conversion_command, p_err.decode(errors='ignore') ))
+
+                output.seek(0)
+                out_f.write(output.read())
+                break  # 成功编码，跳出循环
+            except (CouldntEncodeError, OperationTimeoutError) as e:
+                if attempt == max_retries - 1:
+                    # 最后一次尝试失败，重新抛出异常
+                    raise e
+                # 不是最后一次尝试，等待一段时间后重试
+                time.sleep(retry_delay)
+                retry_delay *= 2  # 指数退避
 
         finally:
-            data.close()
-            output.close()
-            os.unlink(data.name)
-            os.unlink(output.name)
+            # 资源管理器会自动清理临时文件，所以我们不需要手动清理
+            pass
 
         out_f.seek(0)
         return out_f
